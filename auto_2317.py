@@ -7,11 +7,6 @@ from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 import pandas as pd
-import openpyxl
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from openpyxl.utils import get_column_letter
-from openpyxl.chart import BarChart, Reference
-from openpyxl.formatting.rule import CellIsRule
 from PIL import Image, ImageDraw, ImageFont
 
 # 相容新版 Pillow 與 ddddocr
@@ -31,12 +26,17 @@ FOREIGN_CODES = {
     "8900", "8960", "9A81"
 }
 
-# ================= 1. 自動破解驗證碼並下載證交所 BSR CSV =================
-def fetch_twse_bsr_csv(stock_id: str, max_retries: int = 10) -> tuple[str, str]:
+# ================= 1. 自動破解驗證碼並下載證交所 BSR 資料 =================
+def fetch_twse_bsr_data(stock_id: str, max_retries: int = 12) -> tuple[pd.DataFrame, str]:
+    base_url = "https://bsr.twse.com.tw/bshtm/"
     menu_url = "https://bsr.twse.com.tw/bshtm/bsMenu.aspx"
+    content_url = "https://bsr.twse.com.tw/bshtm/bsContent.aspx"
     csv_url = "https://bsr.twse.com.tw/bshtm/bsContent.aspx?v=t"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+
+    base_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+        "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
     }
 
     ocr = ddddocr.DdddOcr(show_ad=False)
@@ -44,20 +44,26 @@ def fetch_twse_bsr_csv(stock_id: str, max_retries: int = 10) -> tuple[str, str]:
     for attempt in range(1, max_retries + 1):
         try:
             session = requests.Session()
-            session.headers.update(headers)
+            session.headers.update(base_headers)
 
-            # 1. 取得首頁表單隱藏欄位與驗證碼圖片網址
-            resp = session.get(menu_url, timeout=20)
+            # 1. 先進入入口頁建立 Cookie，再抓 bsMenu.aspx
+            session.get(base_url, timeout=20)
+            resp = session.get(menu_url, headers={"Referer": base_url}, timeout=20)
             resp.raise_for_status()
             soup = BeautifulSoup(resp.text, "html.parser")
 
+            # 只收集 hidden / text 與「已勾選的 radio/checkbox」，排除 btnReset 等按鈕
             payload = {}
             for inp in soup.find_all("input"):
                 name = inp.get("name")
-                if name:
+                if not name:
+                    continue
+                inp_type = (inp.get("type") or "text").lower()
+                if inp_type in ("hidden", "text"):
+                    payload[name] = inp.get("value", "")
+                elif inp_type in ("radio", "checkbox") and inp.has_attr("checked"):
                     payload[name] = inp.get("value", "")
 
-            # 從網頁隱藏欄位取得該份報表的真實交易日期 (YYYYMMDD -> YYYY-MM-DD)
             raw_date = payload.get("HiddenField_spDate", "").strip()
             if len(raw_date) == 8 and raw_date.isdigit():
                 trade_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}"
@@ -71,7 +77,7 @@ def fetch_twse_bsr_csv(stock_id: str, max_retries: int = 10) -> tuple[str, str]:
                 continue
 
             captcha_url = urljoin(menu_url, img_tag["src"])
-            img_resp = session.get(captcha_url, timeout=20)
+            img_resp = session.get(captcha_url, headers={"Referer": menu_url}, timeout=20)
             img_resp.raise_for_status()
 
             # 2. 用 ddddocr 辨識 5 碼驗證碼
@@ -81,12 +87,17 @@ def fetch_twse_bsr_csv(stock_id: str, max_retries: int = 10) -> tuple[str, str]:
                 print(f"[第 {attempt} 次] 辨識長度不符 ({code})，直接重試...")
                 continue
 
-            # 3. 送出查詢表單
+            # 3. 送出查詢表單（僅帶入 btnOK）
             payload["TextBox_Stkno"] = stock_id
             payload["CaptchaControl1"] = code
             payload["btnOK"] = "查詢"
 
-            post_resp = session.post(menu_url, data=payload, timeout=20)
+            post_headers = {
+                "Referer": menu_url,
+                "Origin": "https://bsr.twse.com.tw",
+                "Content-Type": "application/x-www-form-urlencoded",
+            }
+            post_resp = session.post(menu_url, data=payload, headers=post_headers, timeout=20)
             post_resp.raise_for_status()
 
             if "驗證碼錯誤" in post_resp.text:
@@ -94,34 +105,40 @@ def fetch_twse_bsr_csv(stock_id: str, max_retries: int = 10) -> tuple[str, str]:
                 time.sleep(1)
                 continue
 
-            # 4. 下載 CSV 原始內容
-            csv_resp = session.get(csv_url, timeout=20)
-            csv_resp.raise_for_status()
+            if "HyperLink_DownloadCSV" not in post_resp.text:
+                print(f"[第 {attempt} 次] 查詢未通過驗證 ({code})，自動重試...")
+                time.sleep(1)
+                continue
 
-            csv_text = None
-            for enc in ("utf-8-sig", "cp950", "big5"):
-                try:
-                    decoded = csv_resp.content.decode(enc)
-                    if "券商" in decoded and stock_id in decoded:
-                        csv_text = decoded
-                        break
-                except UnicodeDecodeError:
-                    continue
+            print(f"🔑 [第 {attempt} 次] 驗證碼通過 ({code})！正在下載交易明細...")
 
-            if csv_text:
-                print(f"✅ [第 {attempt} 次] 成功破解驗證碼 ({code}) 並下載資料！交易日期：{trade_date}")
-                return csv_text, trade_date
+            # 4A. 優先嘗試下載官方 CSV（帶完整 Referer）
+            csv_resp = session.get(csv_url, headers={"Referer": menu_url}, timeout=20)
+            if csv_resp.status_code == 200:
+                for enc in ("utf-8-sig", "cp950", "big5"):
+                    try:
+                        decoded = csv_resp.content.decode(enc)
+                        if "券商" in decoded and stock_id in decoded:
+                            print(f"✅ 成功下載 CSV！交易日期：{trade_date}")
+                            return parse_csv_text(decoded), trade_date
+                    except UnicodeDecodeError:
+                        continue
 
-            print(f"[第 {attempt} 次] 尚未取得有效 CSV，重試中...")
-            time.sleep(1)
+            # 4B. 備援路線：若 CSV 端點仍受限，直接解析 bsContent.aspx 網頁表格
+            print(f"ℹ️ CSV 端點回應 {csv_resp.status_code}，切換為直接解析網頁明細表...")
+            html_resp = session.get(content_url, headers={"Referer": menu_url}, timeout=20)
+            html_resp.raise_for_status()
+            df = parse_bsr_html(html_resp.text)
+            print(f"✅ 成功從網頁解析明細！交易日期：{trade_date}")
+            return df, trade_date
 
         except Exception as e:
-            print(f"[第 {attempt} 次] 連線異常：{e}")
+            print(f"[第 {attempt} 次] 連線或解析異常：{e}")
             time.sleep(2)
 
-    raise RuntimeError(f"連續嘗試 {max_retries} 次仍無法下載證交所 BSR CSV，請稍後再試。")
+    raise RuntimeError(f"連續嘗試 {max_retries} 次仍無法取得證交所 BSR 資料，請稍後再試。")
 
-# ================= 2. 解析 CSV 與計算邏輯 =================
+# ================= 2. 解析 CSV 或 HTML 明細與計算邏輯 =================
 def parse_csv_text(csv_text: str) -> pd.DataFrame:
     rows = []
     reader = csv.reader(io.StringIO(csv_text))
@@ -137,9 +154,24 @@ def parse_csv_text(csv_text: str) -> pd.DataFrame:
         raise ValueError("CSV 內容為空，無法解析。")
 
     df = pd.DataFrame(rows, columns=["序號", "券商", "價格", "買進股數", "賣出股數"])
-    df["價格"] = pd.to_numeric(df["價格"], errors="coerce").fillna(0.0)
-    df["買進股數"] = pd.to_numeric(df["買進股數"], errors="coerce").fillna(0.0)
-    df["賣出股數"] = pd.to_numeric(df["賣出股數"], errors="coerce").fillna(0.0)
+    return normalize_trade_df(df)
+
+def parse_bsr_html(html_text: str) -> pd.DataFrame:
+    soup = BeautifulSoup(html_text, "html.parser")
+    rows = []
+    for tr in soup.find_all("tr"):
+        tds = [td.get_text(strip=True) for td in tr.find_all("td")]
+        if len(tds) == 5 and tds[0].isdigit():
+            rows.append(tds)
+    if not rows:
+        raise ValueError("網頁中找不到分點交易明細列。")
+    df = pd.DataFrame(rows, columns=["序號", "券商", "價格", "買進股數", "賣出股數"])
+    return normalize_trade_df(df)
+
+def normalize_trade_df(df: pd.DataFrame) -> pd.DataFrame:
+    for col in ("價格", "買進股數", "賣出股數"):
+        df[col] = df[col].astype(str).str.replace(",", "", regex=False)
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
     df["券商"] = df["券商"].str.replace("\u3000", "", regex=False).str.replace(" ", "", regex=False).str.strip()
     df["券商代碼"] = df["券商"].str[:4]
     df["券商名稱"] = df["券商"].str[4:]
@@ -208,7 +240,7 @@ def analyze_data(df: pd.DataFrame):
 
     return grp, top20_buy, top20_sell, other_dt, total_vol, f_buy, f_sell, f_net
 
-# ================= 3. 繪製高解析度對照表圖片（相容 Linux 與 Windows 字型） =================
+# ================= 3. 繪製高解析度對照表圖片 =================
 def load_fonts():
     reg_candidates = [
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -377,8 +409,7 @@ def send_telegram_photo(image_path: str, caption: str):
     print("✅ 報表圖片已成功傳送到 Telegram！")
 
 if __name__ == "__main__":
-    csv_text, trade_date = fetch_twse_bsr_csv(STOCK_ID)
-    df = parse_csv_text(csv_text)
+    df, trade_date = fetch_twse_bsr_data(STOCK_ID)
     grp, top20_buy, top20_sell, other_dt, total_vol, f_buy, f_sell, f_net = analyze_data(df)
     img_file = build_image(top20_buy, top20_sell, other_dt, total_vol, f_buy, f_sell, f_net, trade_date)
 
