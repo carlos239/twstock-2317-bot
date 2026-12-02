@@ -1,0 +1,31 @@
+name: Daily 2317 Cloud Report
+
+on:
+  schedule:
+    # 週一至週五 UTC 09:30 = 台灣時間 17:30 自動執行
+    - cron: "30 9 * * 1-5"
+  workflow_dispatch: # 允許隨時在網頁手動按按鈕測試
+
+jobs:
+  run-report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Chinese fonts (Noto CJK)
+        run: sudo apt-get update && sudo apt-get install -y fonts-noto-cjk
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python packages
+        run: pip install -r requirements.txt
+
+      - name: Run auto scraper and send to Telegram
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python auto_2317.py
