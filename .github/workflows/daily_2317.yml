@@ -2,9 +2,9 @@ name: Daily 2317 Cloud Report
 
 on:
   schedule:
-    # 週一至週五 UTC 09:30 = 台灣時間 17:30 自動執行
-    - cron: "30 9 * * 1-5"
-  workflow_dispatch: # 允許隨時在網頁手動按按鈕測試
+    # 週一至週五 UTC 09:23 = 台灣時間 17:23 自動執行
+    - cron: "23 9 * * 1-5"
+  workflow_dispatch:
 
 jobs:
   run-report:
